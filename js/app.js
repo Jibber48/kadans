@@ -33,7 +33,7 @@ function defaultState() {
     levels: { end: 2.75, tem: 1.75, ss: 3.0, thr: 3.25, vo2: 4.25, ana: 4.0 },
     levelLog: [], ftpLog: [{ date: todayIso(), ftp: 228, why: 'Start value' }],
     fitness0: M.initialFitness(), bt: {}, ftpDismiss: null,
-    calendar: [], custom: [], nextId: 1,
+    calendar: [], custom: [], nextId: 1, aiMode: true,
   };
 }
 async function save() { await kvSet('state', S); }
@@ -141,16 +141,60 @@ function addToCalendar(date, wid, extra = {}) {
 }
 
 // ---------- shared bits ----------
+let AIC = { key: '', map: new Map() };
+function aiScore(w) {
+  if (!FIT) computeFitness();
+  const key = `${S.ftp}|${FIT.sig.tp.toFixed(1)}|${FIT.sig.hie.toFixed(0)}|${FIT.sig.pp.toFixed(0)}`;
+  if (AIC.key !== key) AIC = { key, map: new Map() };
+  if (!AIC.map.has(w.id)) AIC.map.set(w.id, M.aiScore(M.aiFeatures(w.s, S.ftp, FIT.sig)));
+  return AIC.map.get(w.id);
+}
+function diffOf(w) {
+  if (S.aiMode !== false) { const sc = aiScore(w); return { ...M.aiCategory(sc), d: sc, ai: true }; }
+  return M.difficulty({ ...w, z: zoneOf(w) }, S.levels, S.ftp);
+}
 function diffChip(w) {
-  const d = M.difficulty({ ...w, z: zoneOf(w) }, S.levels, S.ftp);
+  const d = diffOf(w);
   if (!d) return '';
-  return `<span class="chip" style="background:${d.color}" title="level ${w.l} vs your ${M.zoneName(zoneOf(w))} level ${S.levels[zoneOf(w)]}">${d.name}</span>`;
+  return `<span class="chip" style="background:${d.color}" title="${d.ai ? `AI-like score ${d.d.toFixed(2)}` : `level ${w.l} vs your ${M.zoneName(zoneOf(w))} level ${S.levels[zoneOf(w)]}`}">${d.name}</span>`;
 }
 function zoneLabel(w) {
   const z = zoneOf(w);
   return `<span class="zbar" style="background:${M.zoneColor(z)}"></span>${M.zoneName(z)} ${w.l != null ? w.l.toFixed(1) : ''}`;
 }
 const hm = (s) => { const h = Math.floor(s / 3600), m = Math.round((s % 3600) / 60); return h ? `${h}:${String(m).padStart(2, '0')}` : `${m} min`; };
+
+// AI-like plan: keep each day's zone and duration, pick the workout whose AI-like score is nearest
+// to a target that rises over the build weeks. Recovery weeks and endurance days aim lower.
+function adaptPlan(p) {
+  const nonRec = p.weeks.map((w, i) => (w.r ? -1 : i)).filter((i) => i >= 0);
+  const used = new Set();
+  const byZone = new Map();
+  for (const w of W.values()) {
+    if (!w.s?.length || w.o || w.custom || w.l == null) continue;
+    const z = zoneOf(w);
+    if (!byZone.has(z)) byZone.set(z, []);
+    byZone.get(z).push(w);
+  }
+  return p.weeks.map((wk, i) => wk.days.map((d) => {
+    const o = d[1] ? W.get(d[1]) : null;
+    if (!o) return d[1];
+    const z = zoneOf(o), dur = stats(o).dur;
+    const k = nonRec.indexOf(i);
+    const prog = nonRec.length > 1 && k >= 0 ? k / (nonRec.length - 1) : 0;
+    let target = z === 'end' ? 0.3 : M.AI_TARGET.min + (M.AI_TARGET.max - M.AI_TARGET.min) * prog;
+    if (wk.r) target = z === 'end' ? 0.15 : M.AI_TARGET.min - 0.3;
+    let best = o, bv = Infinity;
+    for (const w of byZone.get(z) || []) {
+      const dd = Math.abs(stats(w).dur - dur);
+      if (dd > 900) continue;
+      const v = Math.abs(aiScore(w) - target) + dd / 1800 + (used.has(w.id) ? 0.6 : 0) - (w.id === o.id ? 0.2 : 0);
+      if (v < bv) { bv = v; best = w; }
+    }
+    used.add(best.id);
+    return best.id;
+  }));
+}
 
 // ---------- views ----------
 const views = {};
@@ -184,7 +228,7 @@ views.calendar = (q) => {
         if (c.done) continue;
         const w = W.get(c.wid);
         if (!w) { items += `<div class="ev other"><div class="nm">${esc(c.title || 'Activity')}</div><div class="meta muted">${esc(c.kind || '')}</div></div>`; continue; }
-        const dif = M.difficulty({ ...w, z: zoneOf(w) }, S.levels, S.ftp);
+        const dif = diffOf(w);
         items += `<a class="ev" href="#/w/${w.id}?c=${c.id}" style="border-left-color:${M.zoneColor(zoneOf(w))}"><div class="nm">${esc(w.n)}</div><div class="meta muted">${hm(stats(w).dur)} · ${Math.round(stats(w).tss)} TSS${dif ? ` · <b style="color:${dif.color}">${dif.name}</b>` : ''}</div>${profileSvg(w.s, { mini: true, w: 200, h: 22 })}</a>`;
       }
       cells += `<div class="day ${d < t ? 'past' : ''} ${d === t ? 'now' : ''}"><div class="dn"><span>${dd.getDate() === 1 || (k === 0 && i === 0) ? MON[dd.getMonth()] + ' ' : ''}${dd.getDate()}</span><a class="add" href="#/browse?date=${d}" title="Add workout">+</a></div>${items}</div>`;
@@ -211,23 +255,26 @@ views.w = (q, id) => {
   const st = stats(w);
   const c = q.c ? S.calendar.find((x) => x.id === Number(q.c)) : null;
   const z = zoneOf(w);
-  const dif = M.difficulty({ ...w, z }, S.levels, S.ftp);
+  const dif = diffOf(w);
+  const difL = M.difficulty({ ...w, z }, S.levels, S.ftp);
   // Alternates: same zone, duration within 15 min, sorted by distance to your level
   const alts = [...W.values()].filter((x) => x.id !== w.id && zoneOf(x) === z && x.l != null && Math.abs(stats(x).dur - st.dur) <= 900)
-    .sort((a, b) => Math.abs(a.l - (w.l ?? 0)) - Math.abs(b.l - (w.l ?? 0))).slice(0, 8);
+    .sort((a, b) => S.aiMode !== false ? Math.abs(aiScore(a) - aiScore(w)) - Math.abs(aiScore(b) - aiScore(w)) : Math.abs(a.l - (w.l ?? 0)) - Math.abs(b.l - (w.l ?? 0))).slice(0, 8);
   return `<div class="whead"><div class="top"><h1>${esc(w.n)}</h1><div class="small" style="color:#9aa3b2">${M.zoneName(z)} ${w.l != null ? w.l.toFixed(1) : '(no level)'} · ${esc(w.pr || '')}${w.z ? '' : ' · zone estimated'}</div></div>
     <div class="body"><div style="padding:14px 14px 6px">${profileSvg(w.s, { dark: true, ftp: S.ftp, h: 210, w: 900 })}</div>
     <div class="stats"><div><span>Duration</span><span class="num">${M.fmtTime(st.dur, true)}</span></div><div><span>NP</span><span class="num">${Math.round(st.np)} W</span></div><div><span>TSS</span><span class="num">${Math.round(st.tss)}</span></div><div><span>IF</span><span class="num">${st.if.toFixed(2)}</span></div><div><span>kJ</span><span class="num">${Math.round(st.kj)}</span></div></div></div></div>
     <div class="wrap"><div class="grid2" style="grid-template-columns:2fr 1fr">
       <div>
-        <div class="card" style="margin-bottom:16px"><h2>Predicted difficulty</h2>${dif ? `<div class="row"><span class="chip" style="background:${dif.color};font-size:14px;padding:4px 12px">${dif.name}</span><span class="muted">Workout level ${w.l.toFixed(1)} − your ${M.zoneName(z)} level ${S.levels[z].toFixed(1)} = ${dif.d >= 0 ? '+' : ''}${dif.d.toFixed(1)}</span></div>` : '<span class="muted">No level for this workout.</span>'}
-        <div class="row small muted" style="margin-top:10px">${M.DIFF.slice(1).map((x) => `<span><span class="zbar" style="background:${x.color}"></span>${x.name}</span>`).join(' ')}</div></div>
+        <div class="card" style="margin-bottom:16px"><div class="row" style="justify-content:space-between"><h2 style="margin:0">Predicted difficulty</h2><label class="row small"><input type="checkbox" data-act="aimode" ${S.aiMode !== false ? 'checked' : ''}> AI-like model</label></div>
+        <div class="row" style="margin-top:10px"><span class="chip" style="background:${dif?.color || '#999'};font-size:14px;padding:4px 12px">${dif?.name || 'Unknown'}</span>
+        <span class="muted">${dif?.ai ? `Score ${dif.d.toFixed(2)} (0 easy … 5 fail), from your fitness signature and FTP.` : difL ? `Workout level ${w.l.toFixed(1)} − your ${M.zoneName(z)} level ${S.levels[z].toFixed(1)} = ${difL.d >= 0 ? '+' : ''}${difL.d.toFixed(1)}` : 'No level for this workout.'}</span></div>
+        ${dif?.ai && difL ? `<p class="small muted" style="margin-bottom:0">Level rule: ${difL.name} (workout ${w.l.toFixed(1)} vs your level ${S.levels[z].toFixed(1)}).</p>` : ''}</div>
         <div class="card" style="margin-bottom:16px"><h2>Description</h2><p style="margin:0;line-height:1.5">${esc(w.d) || '<span class="muted">No description.</span>'}</p></div>
         <div class="card"><h2>Alternates</h2><table class="t">${alts.map((a) => `<tr class="click" data-go="#/w/${a.id}${c ? `?c=${c.id}&swap=1` : ''}"><td style="width:120px">${profileSvg(a.s, { mini: true, w: 120, h: 24 })}</td><td><b>${esc(a.n)}</b><br><span class="small muted">${zoneLabel(a)} · ${hm(stats(a).dur)}</span></td><td>${diffChip(a)}</td>${c ? `<td><button class="btn sm" data-act="swap" data-c="${c.id}" data-w="${a.id}">Use</button></td>` : ''}</tr>`).join('') || '<tr><td class="muted">None</td></tr>'}</table></div>
       </div>
       <div>
         <div class="card" style="margin-bottom:16px">
-          ${c ? `<div class="muted small">Planned on</div><div class="row" style="margin:4px 0 10px"><input type="date" value="${c.date}" data-act="move" data-c="${c.id}"><button class="btn sm danger" data-act="rmcal" data-c="${c.id}">Remove</button></div>${c.plan ? `<div class="small muted" style="margin-bottom:10px">From plan: ${esc(c.plan)}</div>` : ''}`
+          ${c ? `<div class="muted small">Planned on</div><div class="row" style="margin:4px 0 10px"><input type="date" value="${c.date}" data-act="move" data-c="${c.id}"><button class="btn sm danger" data-act="rmcal" data-c="${c.id}">Remove</button></div>${c.plan ? `<div class="small muted" style="margin-bottom:10px">From plan: ${esc(c.plan)}${c.orig && c.orig !== c.wid && W.get(c.orig) ? ` · original workout: <a href="#/w/${c.orig}?c=${c.id}">${esc(W.get(c.orig).n)}</a> <button class="btn sm" data-act="swap" data-c="${c.id}" data-w="${c.orig}">Use original</button>` : ''}</div>` : ''}`
             : `<div class="muted small">Add to calendar</div><div class="row" style="margin:4px 0 10px"><input type="date" id="adddate" value="${q.date || todayIso()}"><button class="btn pri" data-act="addcal" data-w="${w.id}">Add</button></div>`}
           <button class="btn pri" style="width:100%;padding:11px;margin-bottom:14px;font-size:16px" data-act="ride" data-w="${w.id}" ${c ? `data-c="${c.id}"` : ''}>▶ Ride this workout</button>
           <div class="muted small" style="margin-bottom:6px">Download for other apps or devices</div>
@@ -245,7 +292,7 @@ views.browse = (q) => {
   if (f.q) { const s = f.q.toLowerCase(); list = list.filter((w) => w.n.toLowerCase().includes(s)); }
   if (f.zones.length) list = list.filter((w) => f.zones.includes(zoneOf(w)));
   list = list.filter((w) => { const m = stats(w).dur / 60; return m >= f.dmin && m <= f.dmax; });
-  if (f.diff) list = list.filter((w) => M.difficulty({ ...w, z: zoneOf(w) }, S.levels, S.ftp)?.id === f.diff);
+  if (f.diff) list = list.filter((w) => diffOf(w)?.id === f.diff);
   list.sort((a, b) => (zoneOf(a) || '').localeCompare(zoneOf(b) || '') || (a.l ?? 0) - (b.l ?? 0));
   const shown = list.slice(0, 250);
   return `<div class="wrap"><h1>Browse workouts</h1>
@@ -253,7 +300,7 @@ views.browse = (q) => {
     <div class="card" style="margin-bottom:12px"><div class="row"><input type="search" placeholder="Search name" value="${esc(f.q)}" data-act="bq" style="min-width:200px">
       ${M.ZONES.map((z) => `<button class="pill ${f.zones.includes(z.id) ? 'on' : ''}" data-act="bz" data-z="${z.id}"><span class="zbar" style="background:${z.color}"></span>${z.name}</button>`).join('')}</div>
       <div class="row" style="margin-top:10px">Duration <input type="number" value="${f.dmin}" data-act="bdmin"> – <input type="number" value="${f.dmax}" data-act="bdmax"> min
-      <select data-act="bdiff"><option value="">Any difficulty</option>${M.DIFF.map((d) => `<option value="${d.id}" ${f.diff === d.id ? 'selected' : ''}>${d.name}</option>`).join('')}</select>
+      <select data-act="bdiff"><option value="">Any difficulty</option>${(S.aiMode !== false ? M.AI_CATS : M.DIFF).map((d) => `<option value="${d.id}" ${f.diff === d.id ? 'selected' : ''}>${d.name}</option>`).join('')}</select>
       <span class="muted small">${list.length} workouts${list.length > shown.length ? `, first ${shown.length} shown` : ''}</span></div></div>
     <div class="card"><table class="t"><tr><th></th><th>Workout</th><th>Duration</th><th>TSS</th><th>Difficulty</th>${q.date ? '<th></th>' : ''}</tr>
     ${shown.map((w) => `<tr class="click" data-go="#/w/${w.id}${q.date ? `?date=${q.date}` : ''}"><td style="width:140px">${profileSvg(w.s, { mini: true, w: 140, h: 28 })}</td><td><b>${esc(w.n)}</b><br><span class="small muted">${zoneLabel(w)}</span></td><td class="num">${hm(stats(w).dur)}</td><td class="num">${Math.round(stats(w).tss)}</td><td>${diffChip(w)}</td>${q.date ? `<td><button class="btn sm pri" data-act="pick" data-w="${w.id}" data-date="${q.date}">Add</button></td>` : ''}</tr>`).join('')}</table></div></div>`;
@@ -266,6 +313,7 @@ views.plans = () => {
   const groups = { base: 'Base', build: 'Build', specialty: 'Specialty' };
   const mine = (LIB?.plans || []).filter((p) => p.ai);
   return `<div class="wrap"><h1>Training plans</h1>
+    <div class="card" style="margin-bottom:12px"><label class="row"><input type="checkbox" data-act="aimode" ${S.aiMode !== false ? 'checked' : ''}> <b>AI-like plans</b> <span class="muted small">On: each plan day keeps its zone and duration, but Kadans picks the workout that fits your fitness (week by week a bit harder, recovery weeks easy). Off: the original fixed plan workouts.</span></label></div>
     <div class="card" style="margin-bottom:12px"><div class="row">${['', 'Low Volume', 'Mid Volume', 'High Volume'].map((v) => `<button class="pill ${f.vol === v ? 'on' : ''}" data-act="pv" data-v="${v}">${v || 'All volumes'}</button>`).join('')}
     <label class="row small"><input type="checkbox" ${f.masters ? 'checked' : ''} data-act="pm"> Masters</label><label class="row small"><input type="checkbox" ${f.tri ? 'checked' : ''} data-act="pt"> Show triathlon</label></div></div>
     ${mine.length ? `<h2 style="margin-top:20px">Copied from your TrainerRoad calendar</h2><div class="card"><table class="t"><tr><th>Plan</th><th>Weeks</th><th>Hours / week</th><th>TSS / week</th></tr>${mine.map((p) => `<tr class="click" data-go="#/plan/${p.id}"><td><b>${esc(p.n)}</b></td><td>${p.weeks.length}</td><td class="num">${p.h.toFixed(1)}</td><td class="num">${p.tss}</td></tr>`).join('')}</table></div>` : ''}
@@ -280,7 +328,7 @@ views.plan = (q, id) => {
   const p = (LIB?.plans || []).find((x) => x.id === Number(id));
   if (!p) return `<div class="wrap"><h1>Plan not found</h1></div>`;
   const nextMon = addDays(monday(todayIso()), 7);
-  const counts = {};
+  const picks = S.aiMode !== false && !p.ai ? adaptPlan(p) : null;
   return `<div class="wrap"><div class="muted small"><a href="#/plans">Training plans</a> / ${esc(p.c)}</div><h1>${esc(p.n)}</h1>
     <div class="grid2" style="grid-template-columns:2fr 1fr"><div class="card"><p style="margin-top:0;line-height:1.5">${esc(p.d)}</p><div class="row small muted">${p.weeks.length} weeks · ${p.h.toFixed(1)} h/week · ${p.tss} TSS/week</div></div>
     <div class="card"><h2>Add plan to calendar</h2><div class="row"><label>Start Monday <input type="date" id="pstart" value="${p.start || nextMon}"></label></div>
@@ -288,10 +336,11 @@ views.plan = (q, id) => {
     <div class="row" style="margin-top:10px"><button class="btn pri" data-act="addplan" data-p="${p.id}">Add ${p.weeks.length} weeks</button></div>
     <p class="small muted">Swim and run days are added as notes.</p></div></div>
     ${p.weeks.map((wk, i) => `<div class="card" style="margin-top:14px"><div class="row" style="justify-content:space-between"><h2 style="margin:0">${esc(wk.n)}${wk.r ? ' <span class="chip ghost">Recovery</span>' : ''}</h2></div>${wk.d ? `<p class="small muted" style="line-height:1.45">${esc(wk.d)}</p>` : ''}
-      <table class="t">${wk.days.map((d) => {
-        const w = d[1] ? W.get(d[1]) : null;
+      <table class="t">${wk.days.map((d, j) => {
+        const w = d[1] ? W.get(picks ? picks[i][j] : d[1]) : null;
+        const orig = picks && d[1] && picks[i][j] !== d[1] ? W.get(d[1]) : null;
         if (!w) return `<tr><td style="width:50px">${DAYN[d[0]]}</td><td colspan="4" class="muted">${esc(d[2] || '')} (${esc(d[4] || '')})</td></tr>`;
-        return `<tr class="click" data-go="#/w/${w.id}"><td style="width:50px">${DAYN[d[0]]}</td><td style="width:130px">${profileSvg(w.s, { mini: true, w: 130, h: 24 })}</td><td><b>${esc(w.n)}</b><br><span class="small muted">${zoneLabel(w)}</span></td><td class="num">${hm(stats(w).dur)} · ${Math.round(stats(w).tss)} TSS</td><td>${diffChip(w)}</td></tr>`;
+        return `<tr class="click" data-go="#/w/${w.id}"><td style="width:50px">${DAYN[d[0]]}</td><td style="width:130px">${profileSvg(w.s, { mini: true, w: 130, h: 24 })}</td><td><b>${esc(w.n)}</b><br><span class="small muted">${zoneLabel(w)}${orig ? ` · original: ${esc(orig.n)}` : ''}</span></td><td class="num">${hm(stats(w).dur)} · ${Math.round(stats(w).tss)} TSS</td><td>${diffChip(w)}</td></tr>`;
       }).join('')}</table></div>`).join('')}</div>`;
 };
 
@@ -444,9 +493,10 @@ document.addEventListener('click', async (e) => {
         const start = monday($('#pstart').value);
         const end = addDays(start, p.weeks.length * 7 - 1);
         if ($('#preplace').checked) S.calendar = S.calendar.filter((c) => c.done || c.date < start || c.date > end);
-        p.weeks.forEach((wk, i) => wk.days.forEach((x) => {
+        const picks = S.aiMode !== false && !p.ai ? adaptPlan(p) : null;
+        p.weeks.forEach((wk, i) => wk.days.forEach((x, j) => {
           const date = addDays(start, i * 7 + x[0]);
-          if (x[1]) addToCalendar(date, x[1], { plan: p.n, week: i + 1 });
+          if (x[1]) addToCalendar(date, picks ? picks[i][j] : x[1], { plan: p.n, week: i + 1, orig: x[1] });
           else addToCalendar(date, 0, { plan: p.n, week: i + 1, title: x[2], kind: x[4] === 'bike' ? `${x[3]} min ride` : `${x[4]} ${x[3]} min` });
         }));
         await save(); toast(`${p.n} added from ${nice(start)}`); location.hash = `#/calendar?from=${addDays(start, -7)}`; break;
@@ -508,6 +558,7 @@ document.addEventListener('change', async (e) => {
     case 'bdmin': BROWSE.dmin = Number(e.target.value); route(); break;
     case 'bdmax': BROWSE.dmax = Number(e.target.value); route(); break;
     case 'bdiff': BROWSE.diff = e.target.value; route(); break;
+    case 'aimode': S.aiMode = e.target.checked; await save(); route(); break;
     case 'pm': PLANF.masters = e.target.checked; route(); break;
     case 'pt': PLANF.tri = e.target.checked; route(); break;
     case 'lvl': {

@@ -285,3 +285,52 @@ export function fmtTime(s, long) {
   if (h || long) return `${h}:${String(m).padStart(2, '0')}:${String(x).padStart(2, '0')}`;
   return `${m}:${String(x).padStart(2, '0')}`;
 }
+
+// ---------- AI-like difficulty (own model, fitted on TrainerRoad's AI predictions for Jan, 21 Dec 2026) ----------
+// Features are relative to the fitness signature, so the prediction changes when fitness changes.
+export function aiFeatures(steps, ftp, sig) {
+  const pct = trace(steps);
+  const n = pct.length;
+  const p = new Float64Array(n);
+  for (let i = 0; i < n; i++) p[i] = (pct[i] * ftp) / 100;
+  let wb = sig.hie, minwb = sig.hie, xss = 0, above = 0, nltp = 0, ntp = 0;
+  const lt = sig.tp - 0.0025 * sig.hie;
+  for (let i = 0; i < n; i++) {
+    const P = p[i];
+    if (P > sig.tp) { wb -= P - sig.tp; above += P - sig.tp; } else wb = Math.min(sig.hie, wb + R_RECOVERY * (sig.tp - P));
+    minwb = Math.min(minwb, wb);
+    const d = (sig.hie - Math.max(wb, 0)) / sig.hie, x = P / sig.tp;
+    xss += (x * (0.628 + 0.393 * x + 1.236 * d - 0.425 * d * d)) / 36;
+    if (P > lt) nltp++;
+    if (P > sig.tp) ntp++;
+  }
+  let s4 = 0, roll = 0, c = 0;
+  for (let i = 0; i < n; i++) { roll += p[i]; if (i >= 30) roll -= p[i - 30]; if (i >= 29) { s4 += (roll / 30) ** 4; c++; } }
+  const np = c ? (s4 / c) ** 0.25 : 0;
+  const IF = np / ftp;
+  const m = mmp(Array.from(p), [60, 300, 1200, 3600]);
+  const r = (d) => (n >= d ? m[d] / powerForDuration(sig, d) : 0);
+  return { dur: n / 3600, if: IF, tss: (n / 3600) * IF * IF, xss: xss / 100, dmax: 1 - minwb / sig.hie, wexp: above / sig.hie,
+    fltp: nltp / n, ftp_: ntp / n, r1: r(60), r5: r(300), r20: r(1200), r60: r(3600) };
+}
+export const AI_MODEL = {"names": ["dur", "if", "tss", "xss", "dmax", "wexp", "fltp", "ftp_", "r1", "r5", "r20", "r60"], "mu": [1.398148, 0.783797, 0.830355, 1.020607, 0.213944, 1.248718, 0.394685, 0.166924, 0.474085, 0.723865, 0.765177, 0.668183, 2.433406, 0.624024, 0.780334, 1.215472, 1.067532], "sd": [0.6918, 0.098416, 0.301404, 0.416933, 0.240039, 1.613391, 0.241362, 0.181225, 0.090412, 0.107697, 0.093919, 0.235951, 3.375899, 0.14532, 0.582533, 1.172908, 0.428088], "coef": [0.004265, -0.272404, 0.252183, -0.040195, 0.191884, 0.049657, -0.016509, -0.028481, -0.012143, -0.094541, 0.038754, 0.016191, 0.081456, 0.467908, 0.157691, -0.138788, -0.114486], "b": 0.705785};
+// Ridge regression on standardised features. Fit on TrainerRoad's AI predictions for Jan for 29 Dec 2026
+// (planned date, normal fatigue), 441 workouts: CV MAE 0.08, R2 0.93, Easy/Moderate/Hard 97.7 % same.
+// Score = expected TrainerRoad AI rating: 0 Easy, 1 Moderate, 2 Hard, 3 Very hard, 4 Max effort, 5 Fail.
+export function aiScore(f) {
+  const x = AI_MODEL.names.map((n) => f[n]);
+  const e = [...x, x[0] ** 2, x[1] ** 2, x[2] ** 2, x[3] ** 2, x[0] * x[1]];
+  let s = AI_MODEL.b;
+  for (let i = 0; i < e.length; i++) s += AI_MODEL.coef[i] * ((e[i] - AI_MODEL.mu[i]) / AI_MODEL.sd[i]);
+  return Math.max(0, s);
+}
+export const AI_CATS = [
+  { id: 'easy', name: 'Easy', color: '#3fb27f', max: 0.55 },
+  { id: 'mod', name: 'Moderate', color: '#2f9bd8', max: 1.65 },
+  { id: 'hard', name: 'Hard', color: '#f2a93b', max: 2.5 },
+  { id: 'vh', name: 'Very hard', color: '#e5484d', max: 3.4 },
+  { id: 'max', name: 'Max effort', color: '#8b2d6b', max: 99 },
+];
+export const aiCategory = (s) => AI_CATS.find((c) => s < c.max);
+// Plan targets (TrainerRoad's own AI plan for Jan on 29 Dec: Dolly Varden 1.15, Sailer 1.96).
+export const AI_TARGET = { min: 0.9, max: 1.5 };
