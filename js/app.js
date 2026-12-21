@@ -264,11 +264,13 @@ views.plans = () => {
   const f = PLANF;
   const list = (LIB?.plans || []).filter((p) => (f.tri || !p.tri) && (f.masters === p.m) && (!f.vol || p.n.includes(f.vol)));
   const groups = { base: 'Base', build: 'Build', specialty: 'Specialty' };
+  const mine = (LIB?.plans || []).filter((p) => p.ai);
   return `<div class="wrap"><h1>Training plans</h1>
     <div class="card" style="margin-bottom:12px"><div class="row">${['', 'Low Volume', 'Mid Volume', 'High Volume'].map((v) => `<button class="pill ${f.vol === v ? 'on' : ''}" data-act="pv" data-v="${v}">${v || 'All volumes'}</button>`).join('')}
     <label class="row small"><input type="checkbox" ${f.masters ? 'checked' : ''} data-act="pm"> Masters</label><label class="row small"><input type="checkbox" ${f.tri ? 'checked' : ''} data-act="pt"> Show triathlon</label></div></div>
+    ${mine.length ? `<h2 style="margin-top:20px">Copied from your TrainerRoad calendar</h2><div class="card"><table class="t"><tr><th>Plan</th><th>Weeks</th><th>Hours / week</th><th>TSS / week</th></tr>${mine.map((p) => `<tr class="click" data-go="#/plan/${p.id}"><td><b>${esc(p.n)}</b></td><td>${p.weeks.length}</td><td class="num">${p.h.toFixed(1)}</td><td class="num">${p.tss}</td></tr>`).join('')}</table></div>` : ''}
     ${Object.entries(groups).map(([k, name]) => {
-      const ps = list.filter((p) => p.ph === k);
+      const ps = list.filter((p) => p.ph === k && !p.ai);
       if (!ps.length) return '';
       return `<h2 style="margin-top:20px">${name}</h2><div class="card"><table class="t"><tr><th>Plan</th><th>Weeks</th><th>Hours / week</th><th>TSS / week</th></tr>${ps.map((p) => `<tr class="click" data-go="#/plan/${p.id}"><td><b>${esc(p.n)}</b>${p.pol ? ' <span class="chip ghost">Polarized</span>' : ''}</td><td>${p.weeks.length}</td><td class="num">${p.h.toFixed(1)}</td><td class="num">${p.tss}</td></tr>`).join('')}</table></div>`;
     }).join('')}</div>`;
@@ -281,7 +283,7 @@ views.plan = (q, id) => {
   const counts = {};
   return `<div class="wrap"><div class="muted small"><a href="#/plans">Training plans</a> / ${esc(p.c)}</div><h1>${esc(p.n)}</h1>
     <div class="grid2" style="grid-template-columns:2fr 1fr"><div class="card"><p style="margin-top:0;line-height:1.5">${esc(p.d)}</p><div class="row small muted">${p.weeks.length} weeks · ${p.h.toFixed(1)} h/week · ${p.tss} TSS/week</div></div>
-    <div class="card"><h2>Add plan to calendar</h2><div class="row"><label>Start Monday <input type="date" id="pstart" value="${nextMon}"></label></div>
+    <div class="card"><h2>Add plan to calendar</h2><div class="row"><label>Start Monday <input type="date" id="pstart" value="${p.start || nextMon}"></label></div>
     <label class="row small" style="margin-top:8px"><input type="checkbox" id="preplace" checked> Remove other planned workouts in these weeks</label>
     <div class="row" style="margin-top:10px"><button class="btn pri" data-act="addplan" data-p="${p.id}">Add ${p.weeks.length} weeks</button></div>
     <p class="small muted">Swim and run days are added as notes.</p></div></div>
